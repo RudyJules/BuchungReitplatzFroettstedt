@@ -593,6 +593,19 @@
   .modal-actions.split{justify-content:space-between;align-items:center;}
   .modal-actions .secondary-btn.inline{width:auto;}
   .pw-section .field-label{margin-bottom:10px;}
+  .slot-cell.pending{opacity:0.75;flex-direction:column;align-items:flex-start;justify-content:center;gap:1px;}
+  .pending-note{display:block;font-size:0.68rem;font-style:italic;color:var(--ink-muted);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;}
+  .backup-list{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;}
+  .backup-row{
+    display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 10px;
+    border:1px solid var(--line);border-radius:8px;padding:8px 10px;
+  }
+  .backup-info{display:flex;flex-direction:column;gap:2px;font-size:0.82rem;min-width:0;flex:1 1 160px;}
+  .backup-info strong{font-weight:600;color:var(--ink);}
+  .backup-info span{color:var(--ink-muted);font-size:0.76rem;}
+  .backup-row .secondary-btn{flex:none;width:auto;font-size:0.78rem;padding:6px 10px;}
+  .backup-empty{font-size:0.82rem;color:var(--ink-muted);margin:0;}
+  .backup-file-row{display:flex;flex-direction:column;gap:8px;}
 
   [hidden]{display:none !important;}
 
@@ -747,6 +760,16 @@
       <p class="form-error" id="pwError" hidden></p>
       <button id="changePasswordBtn" class="secondary-btn" type="button">Passwort ändern</button>
     </section>
+    <section>
+      <h3>Sicherungen</h3>
+      <p class="recurring-meta" style="margin-bottom:10px;">Der Plan wird jeden Tag vor der ersten Änderung automatisch gesichert (die letzten 14 Tage), außerdem vor dem Löschen vieler Einträge und vor jeder Wiederherstellung.</p>
+      <div id="backupList" class="backup-list"></div>
+      <div class="backup-file-row">
+        <button id="downloadBackupBtn" class="secondary-btn" type="button">Sicherungsdatei herunterladen</button>
+        <button id="uploadBackupBtn" class="secondary-btn" type="button">Sicherungsdatei einspielen</button>
+        <input type="file" id="uploadBackupInput" accept=".json,application/json" hidden>
+      </div>
+    </section>
     <div class="modal-actions split">
       <button id="logoutBtn" class="secondary-btn inline" type="button">Admin abmelden</button>
       <button id="closeSettingsBtn" class="primary-btn" type="button">Fertig</button>
@@ -835,10 +858,10 @@
     messagingSenderId: "803212988623",
     appId: "1:803212988623:web:0cda06502c94e8d690a7ba"
   };
-  // The Firestore "Datenbank-ID" you chose when creating the database in the
-  // Firebase console (newer projects no longer offer the old "(default)" ID
-  // and require a custom one). Must match exactly.
-  var FIREBASE_DATABASE_ID = "reitplatz-db";
+  // The Firestore database to use. This project (free Spark plan) has only
+  // the standard database "(default)"; extra named databases need the paid
+  // Blaze plan. Must match the name shown in the Firebase console exactly.
+  var FIREBASE_DATABASE_ID = "(default)";
 
   // Default state used until the database connection delivers the real,
   // shared state (or permanently, in local preview mode).
@@ -942,7 +965,11 @@
   var adminToken = lsGet("reitplatz_admin");
 
   function currentAdminHash(){ return (STATE && STATE.adminHash) || DEFAULT_ADMIN_HASH; }
-  function isAdmin(){ return !!adminToken && adminToken === currentAdminHash(); }
+  var pendingAdminToken = null;
+  function isAdmin(){
+    var h = currentAdminHash();
+    return (!!adminToken && adminToken === h) || (!!pendingAdminToken && pendingAdminToken === h);
+  }
 
   function tomorrowIso(){
     var d = new Date();
@@ -1060,7 +1087,11 @@
     newPassword2: document.getElementById("newPassword2"),
     pwError: document.getElementById("pwError"),
     changePasswordBtn: document.getElementById("changePasswordBtn"),
-    logoutBtn: document.getElementById("logoutBtn")
+    logoutBtn: document.getElementById("logoutBtn"),
+    backupList: document.getElementById("backupList"),
+    downloadBackupBtn: document.getElementById("downloadBackupBtn"),
+    uploadBackupBtn: document.getElementById("uploadBackupBtn"),
+    uploadBackupInput: document.getElementById("uploadBackupInput")
   };
 
   var REPEAT_ICON = '<svg class="repeat-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
@@ -1088,12 +1119,13 @@
     return slotEnd.getTime() <= now.getTime();
   }
 
-  function findRecurringMatch(dateIso, weekday, platzId, slotMin){
-    for(var i = 0; i < STATE.recurring.length; i++){
-      var r = STATE.recurring[i];
+  function findRecurringMatch(dateIso, weekday, platzId, slotMin, st){
+    st = st || STATE;
+    for(var i = 0; i < st.recurring.length; i++){
+      var r = st.recurring[i];
       if(r.platzId === platzId && r.slotMin === slotMin && r.weekday === weekday &&
          dateIso >= r.startDate && (!r.endDate || dateIso <= r.endDate) &&
-         r.exceptions.indexOf(dateIso) === -1){
+         (r.exceptions || []).indexOf(dateIso) === -1){
         return r;
       }
     }
@@ -1226,7 +1258,12 @@
         var past = isPastSlot(dateIso, slotMin);
         var cellClasses = "cell slot-cell" + (isLast ? " last-row" : "");
 
-        if(editingKey === key){
+        if(!booking && pendingBookings[key]){
+          html += '<div class="' + cellClasses + ' booked pending">' +
+            '<div class="booked-row"><span class="booking-name">' + escapeHtml(pendingBookings[key]) + '</span></div>' +
+            '<span class="pending-note">wird gespeichert …</span>' +
+          '</div>';
+        } else if(editingKey === key){
           html += '<div class="' + cellClasses + '">' +
             '<form class="book-form" data-key="' + key + '" onsubmit="return false;">' +
               '<input type="text" name="name" maxlength="40" placeholder="Ihr Name" autocomplete="off" required>' +
@@ -1267,12 +1304,23 @@
       });
     });
 
+    // Keep what the user is typing in the booking form when the grid is
+    // redrawn (e.g. because someone else's change just arrived).
+    var draftName = null, hadFocus = false;
+    if(editingKey){
+      var oldInput = els.grid.querySelector('form[data-key="' + cssEscape(editingKey) + '"] input[name="name"]');
+      if(oldInput){ draftName = oldInput.value; hadFocus = document.activeElement === oldInput; }
+    }
+
     els.grid.innerHTML = html;
     attachGridHandlers();
 
     if(editingKey){
-      var input = els.grid.querySelector('form[data-key="' + cssEscape(editingKey) + '"] input');
-      if(input) input.focus();
+      var input = els.grid.querySelector('form[data-key="' + cssEscape(editingKey) + '"] input[name="name"]');
+      if(input){
+        if(draftName !== null) input.value = draftName;
+        if(draftName === null || hadFocus) input.focus();
+      }
     }
   }
 
@@ -1300,9 +1348,12 @@
         if(!canCancelBooking(booking)) return;
         var label = booking ? booking.name : "";
         if(window.confirm('Buchung von "' + label + '" wirklich stornieren?')){
-          var next = cloneState();
-          delete next.bookings[key];
-          commitState(next, "Buchung storniert.");
+          saveChange(function(next){
+            var current = next.bookings[key];
+            if(!current) return "Diese Buchung gibt es nicht mehr.";
+            if(!canCancelBooking(current)) return "Diese Buchung können Sie nicht stornieren.";
+            delete next.bookings[key];
+          }, "Buchung storniert.");
         }
       });
     });
@@ -1320,15 +1371,18 @@
           'OK = nur diesen einen Termin absagen\n' +
           'Abbrechen = weitere Option: ganze Serie beenden'
         );
-        var next = cloneState();
         if(onlyThis){
-          var r2 = next.recurring.find(function(r){ return r.id === ruleId; });
-          if(r2) r2.exceptions.push(occDate);
-          commitState(next, "Einzelner Termin abgesagt.");
+          saveChange(function(next){
+            var r2 = next.recurring.find(function(r){ return r.id === ruleId; });
+            if(!r2) return "Diese Serie gibt es nicht mehr.";
+            if(!r2.exceptions) r2.exceptions = [];
+            if(r2.exceptions.indexOf(occDate) === -1) r2.exceptions.push(occDate);
+          }, "Einzelner Termin abgesagt.");
         } else {
           if(!window.confirm('Ganze Serie "' + label + '" wirklich beenden? Alle zukünftigen Termine werden entfernt.')) return;
-          next.recurring = next.recurring.filter(function(r){ return r.id !== ruleId; });
-          commitState(next, "Serie beendet.");
+          saveChange(function(next){
+            next.recurring = next.recurring.filter(function(r){ return r.id !== ruleId; });
+          }, "Serie beendet.");
         }
       });
     });
@@ -1350,11 +1404,21 @@
           setStatus("Dieser Zeitslot wurde inzwischen von jemand anderem gebucht.", true);
           return;
         }
-        var next = cloneState();
-        next.bookings[key] = { name: name, owner: DEVICE_ID, createdAt: new Date().toISOString() };
+        var kp = key.split("|");
         editingKey = null;
         try{ localStorage.setItem("reitplatz_last_name", name); }catch(e){}
-        commitState(next, "Buchung gespeichert.");
+        pendingBookings[key] = name;
+        renderGrid();
+        saveChange(function(next){
+          if(next.bookings[key]) return "Dieser Zeitslot wurde inzwischen von jemand anderem gebucht.";
+          if(findRecurringMatch(kp[0], parseIsoDate(kp[0]).getDay(), kp[1], Number(kp[2]), next)){
+            return "Dieser Zeitslot ist durch einen wiederkehrenden Termin belegt.";
+          }
+          next.bookings[key] = { name: name, owner: DEVICE_ID, createdAt: new Date().toISOString() };
+        }, "Buchung gespeichert.").then(function(){
+          delete pendingBookings[key];
+          renderGrid();
+        });
       });
       var cancelBtn = form.querySelector(".cancel-edit");
       cancelBtn.addEventListener("click", function(){
@@ -1383,6 +1447,7 @@
     els.newPassword2.value = "";
     els.pwError.hidden = true;
     renderSettings();
+    renderBackups();
     els.settingsBackdrop.hidden = false;
   }
   function closeSettings(){
@@ -1404,11 +1469,11 @@
       input.addEventListener("change", function(){
         var id = input.getAttribute("data-rename");
         var name = input.value.trim() || "Platz";
-        var next = cloneState();
-        next.plaetze = next.plaetze.map(function(p){
-          return p.id === id ? Object.assign({}, p, { name: name }) : p;
-        });
-        commitState(next, "Platzname aktualisiert.");
+        saveChange(function(next){
+          next.plaetze = next.plaetze.map(function(p){
+            return p.id === id ? Object.assign({}, p, { name: name }) : p;
+          });
+        }, "Platzname aktualisiert.");
       });
     });
     els.plaetzeList.querySelectorAll("[data-remove]").forEach(function(btn){
@@ -1416,14 +1481,14 @@
         var id = btn.getAttribute("data-remove");
         var platz = STATE.plaetze.find(function(p){ return p.id === id; });
         if(!window.confirm('"' + (platz ? platz.name : "Platz") + '" wirklich entfernen? Zugehörige Buchungen und wiederkehrende Termine werden gelöscht.')) return;
-        var next = cloneState();
-        next.plaetze = next.plaetze.filter(function(p){ return p.id !== id; });
-        Object.keys(next.bookings).forEach(function(key){
-          if(key.split("|")[1] === id) delete next.bookings[key];
-        });
-        next.recurring = next.recurring.filter(function(r){ return r.platzId !== id; });
-        commitState(next, "Platz entfernt.");
-        renderSettings();
+        saveChange(function(next){
+          if(next.plaetze.length <= 1) return "Die letzte Station kann nicht entfernt werden.";
+          next.plaetze = next.plaetze.filter(function(p){ return p.id !== id; });
+          Object.keys(next.bookings).forEach(function(key){
+            if(key.split("|")[1] === id) delete next.bookings[key];
+          });
+          next.recurring = next.recurring.filter(function(r){ return r.platzId !== id; });
+        }, "Platz entfernt.").then(function(){ renderSettings(); });
       });
     });
 
@@ -1445,9 +1510,14 @@
       els.closeHour.value = String(STATE.hours.close);
       return;
     }
-    var next = cloneState();
-    next.hours = { open: open, close: close };
-    commitState(next, "Öffnungszeiten aktualisiert.");
+    saveChange(function(next){
+      next.hours = { open: open, close: close };
+    }, "Öffnungszeiten aktualisiert.").then(function(ok){
+      if(!ok){
+        els.openHour.value = String(STATE.hours.open);
+        els.closeHour.value = String(STATE.hours.close);
+      }
+    });
   }
 
   // ---- Calendar modal -----------------------------------------------------
@@ -1554,36 +1624,262 @@
       exceptions: [],
       createdAt: new Date().toISOString()
     };
-    var next = cloneState();
-    next.recurring.push(rule);
     try{ localStorage.setItem("reitplatz_last_name", name); }catch(e){}
     closeRecurringModal();
-    commitState(next, "Wiederkehrender Termin angelegt.");
+    saveChange(function(next){
+      var clash = next.recurring.some(function(r){
+        return r.platzId === rule.platzId && r.weekday === rule.weekday && r.slotMin === rule.slotMin &&
+          (!r.endDate || r.endDate >= rule.startDate) && (!rule.endDate || rule.endDate >= r.startDate);
+      });
+      if(clash) return "Zu dieser Zeit gibt es bereits einen wiederkehrenden Termin.";
+      next.recurring.push(rule);
+    }, "Wiederkehrender Termin angelegt.");
   }
 
   // ---- State persistence via Firebase Firestore ----------------------------
+  //
+  // Every change is a TRANSACTION: it reads the newest plan from the database,
+  // applies only this one change to it and writes it back. A device with an
+  // outdated view can therefore never overwrite other people's entries.
+  // Changes are only shown once they are really saved.
+  //
+  // Documents in the collection "reitplatz":
+  //   plan          the booking plan (since the safety update)
+  //   state         the old plan document; read once for migration, then
+  //                 frozen (the Firestore rules forbid writing it, so old
+  //                 cached versions of the page cannot overwrite anything)
+  //   backups       index of the automatic backups
+  //   backup_<id>   one automatic backup each
+
+  var PLAN_DOC = "plan", LEGACY_DOC = "state", BACKUP_INDEX_DOC = "backups";
+  var MAX_DAILY_BACKUPS = 14, MAX_OTHER_BACKUPS = 10;
+  var fsDb = null, backupIndexRef = null, legacyDocRef = null;
+  var saveQueue = Promise.resolve();
+  var pendingBookings = {}; // key -> name, shown as "wird gespeichert" until confirmed
+
+  function defaultState(){
+    return {
+      hours: { open: 8, close: 20 },
+      plaetze: [
+        { id: "p1", name: "Reitplatz" },
+        { id: "p2", name: "Ovalbahn" },
+        { id: "p3", name: "Roundpen" }
+      ],
+      bookings: {},
+      recurring: []
+    };
+  }
+
+  function normalizeState(data){
+    var st = data ? JSON.parse(JSON.stringify(data)) : defaultState();
+    var def = defaultState();
+    if(!st.hours || typeof st.hours.open !== "number" || typeof st.hours.close !== "number") st.hours = def.hours;
+    if(!Array.isArray(st.plaetze) || !st.plaetze.length) st.plaetze = def.plaetze;
+    if(!st.bookings || typeof st.bookings !== "object" || Array.isArray(st.bookings)) st.bookings = {};
+    if(!Array.isArray(st.recurring)) st.recurring = [];
+    st.recurring.forEach(function(r){ if(!Array.isArray(r.exceptions)) r.exceptions = []; });
+    return st;
+  }
 
   function cloneState(){
     return JSON.parse(JSON.stringify(STATE));
   }
 
-  function commitState(nextState, successMsg){
-    STATE = nextState;
-    renderGrid();
-    if(!dbReady || !stateDocRef || !fsApi){
+  function countEntries(st){
+    return Object.keys(st.bookings || {}).length + (st.recurring || []).length;
+  }
+
+  function stamp(){
+    var d = new Date();
+    return isoDate(d) + "_" + pad2(d.getHours()) + "-" + pad2(d.getMinutes()) + "-" + pad2(d.getSeconds());
+  }
+
+  function errText(err){
+    var code = err && err.code ? String(err.code) : "";
+    if(code.indexOf("permission-denied") !== -1){
+      return "keine Berechtigung (bitte die Firebase-Regeln prüfen)";
+    }
+    if(code.indexOf("unavailable") !== -1 || (err && /offline/i.test(err.message || ""))){
+      return "keine Internetverbindung";
+    }
+    return err && err.message ? err.message : "unbekannter Fehler";
+  }
+
+  // mutator(next) changes `next` (a fresh copy of the newest plan) in place.
+  // It may return a text to cancel the change with that message.
+  // opts.backupReason forces an extra backup before the change.
+  // Resolves to true if the change was saved.
+  function saveChange(mutator, successMsg, opts){
+    opts = opts || {};
+    var job = saveQueue.then(function(){ return runSave(mutator, successMsg, opts); });
+    saveQueue = job.then(function(){}, function(){});
+    return job;
+  }
+
+  function runSave(mutator, successMsg, opts){
+    if(!dbReady || !fsApi || !stateDocRef){
       els.previewBanner.hidden = false;
-      setStatus("Nicht gespeichert – keine Datenbankverbindung.", true);
-      return;
+      setStatus("Nicht gespeichert – keine Datenbankverbindung. Bitte Internetverbindung prüfen und Seite neu laden.", true);
+      return Promise.resolve(false);
     }
     saving = true;
     setStatus("Wird gespeichert …");
-    fsApi.setDoc(stateDocRef, nextState).then(function(){
+    var slowTimer = setTimeout(function(){
+      setStatus("Speichern dauert ungewöhnlich lange – bitte Internetverbindung prüfen …", true);
+    }, 12000);
+    var abortMsg = null;
+    var result = null;
+    return fsApi.runTransaction(fsDb, function(tx){
+      abortMsg = null;
+      return Promise.all([tx.get(stateDocRef), tx.get(backupIndexRef)]).then(function(snaps){
+        var cur = normalizeState(snaps[0].exists() ? snaps[0].data() : null);
+        var index = snaps[1].exists() && Array.isArray(snaps[1].data().list) ? snaps[1].data().list.slice() : [];
+        var next = JSON.parse(JSON.stringify(cur));
+        var msg = mutator(next);
+        if(msg){ abortMsg = msg; return; }
+
+        // ---- automatic backups of the state BEFORE this change ----
+        var now = new Date();
+        var reasons = [];
+        var dayId = "day_" + isoDate(now);
+        if(countEntries(cur) > 0 && !index.some(function(b){ return b.id === dayId; })) reasons.push([dayId, "Tagessicherung"]);
+        if(countEntries(cur) - countEntries(next) >= 10) reasons.push(["pre_" + stamp(), "vor Löschung vieler Einträge"]);
+        if(opts.backupReason && countEntries(cur) > 0) reasons.push(["pre_" + stamp() + "_r", opts.backupReason]);
+        reasons.forEach(function(rs){
+          if(index.some(function(b){ return b.id === rs[0]; })) return;
+          tx.set(fsApi.doc(fsDb, "reitplatz", "backup_" + rs[0]), {
+            state: cur, savedAt: now.toISOString(), reason: rs[1]
+          });
+          index.unshift({
+            id: rs[0], savedAt: now.toISOString(), reason: rs[1],
+            bookings: Object.keys(cur.bookings).length, recurring: cur.recurring.length
+          });
+        });
+        if(reasons.length){
+          var days = index.filter(function(b){ return b.id.indexOf("day_") === 0; });
+          var others = index.filter(function(b){ return b.id.indexOf("day_") !== 0; });
+          days.sort(function(a, b){ return a.id < b.id ? 1 : -1; });
+          others.sort(function(a, b){ return a.savedAt < b.savedAt ? 1 : -1; });
+          var drop = days.slice(MAX_DAILY_BACKUPS).concat(others.slice(MAX_OTHER_BACKUPS));
+          drop.forEach(function(b){ tx.delete(fsApi.doc(fsDb, "reitplatz", "backup_" + b.id)); });
+          var keep = days.slice(0, MAX_DAILY_BACKUPS).concat(others.slice(0, MAX_OTHER_BACKUPS));
+          keep.sort(function(a, b){ return a.savedAt < b.savedAt ? 1 : -1; });
+          tx.set(backupIndexRef, { list: keep });
+        }
+
+        next.updatedAt = now.toISOString();
+        tx.set(stateDocRef, next);
+        result = next;
+      });
+    }).then(function(){
+      clearTimeout(slowTimer);
+      saving = false;
+      if(abortMsg){
+        setStatus(abortMsg, true);
+        renderGrid();
+        return false;
+      }
+      STATE = result;
+      renderGrid();
       setStatus(successMsg || "Gespeichert.");
-      saving = false;
+      return true;
     }).catch(function(err){
+      clearTimeout(slowTimer);
       saving = false;
-      setStatus("Speichern fehlgeschlagen: " + (err && err.message ? err.message : "unbekannter Fehler"), true);
+      renderGrid();
+      setStatus("Nicht gespeichert – " + errText(err) + ". Bitte erneut versuchen.", true);
+      return false;
     });
+  }
+
+  // ---- Backups: list, restore, download, upload (admin) --------------------
+
+  function formatStamp(iso){
+    var d = new Date(iso);
+    return d.getDate() + "." + (d.getMonth() + 1) + "." + d.getFullYear() + ", " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + " Uhr";
+  }
+
+  function renderBackups(){
+    if(!dbReady || !fsApi){
+      els.backupList.innerHTML = '<p class="backup-empty">Keine Datenbankverbindung.</p>';
+      return;
+    }
+    els.backupList.innerHTML = '<p class="backup-empty">Wird geladen …</p>';
+    fsApi.getDoc(backupIndexRef).then(function(snap){
+      var list = snap.exists() && Array.isArray(snap.data().list) ? snap.data().list : [];
+      if(!list.length){
+        els.backupList.innerHTML = '<p class="backup-empty">Noch keine Sicherungen vorhanden. Die erste entsteht automatisch bei der ersten Änderung eines Tages.</p>';
+        return;
+      }
+      els.backupList.innerHTML = list.map(function(b){
+        return '<div class="backup-row">' +
+          '<div class="backup-info"><strong>' + escapeHtml(formatStamp(b.savedAt)) + '</strong>' +
+          '<span>' + escapeHtml(b.reason) + ' · ' + b.bookings + ' Buchungen, ' + b.recurring + ' wiederkehrend</span></div>' +
+          '<button type="button" class="secondary-btn inline" data-restore="' + escapeHtml(b.id) + '">Wiederherstellen</button>' +
+        '</div>';
+      }).join("");
+      els.backupList.querySelectorAll("[data-restore]").forEach(function(btn){
+        btn.addEventListener("click", function(){
+          var id = btn.getAttribute("data-restore");
+          var entry = list.find(function(b){ return b.id === id; });
+          if(!window.confirm("Plan auf den Stand vom " + formatStamp(entry.savedAt) + " zurücksetzen?\n\n" +
+            "Alle Änderungen seit diesem Zeitpunkt gehen verloren. Der jetzige Stand wird vorher automatisch gesichert.")) return;
+          fsApi.getDoc(fsApi.doc(fsDb, "reitplatz", "backup_" + id)).then(function(bsnap){
+            if(!bsnap.exists()){ setStatus("Diese Sicherung ist nicht mehr vorhanden.", true); return; }
+            restoreState(bsnap.data().state, "vor Wiederherstellung");
+          }).catch(function(err){ setStatus("Sicherung konnte nicht geladen werden – " + errText(err) + ".", true); });
+        });
+      });
+    }).catch(function(err){
+      els.backupList.innerHTML = '<p class="backup-empty">Sicherungen konnten nicht geladen werden – ' + escapeHtml(errText(err)) + '.</p>';
+    });
+  }
+
+  function restoreState(saved, reason){
+    var src = normalizeState(saved);
+    return saveChange(function(next){
+      next.hours = src.hours;
+      next.plaetze = src.plaetze;
+      next.bookings = src.bookings;
+      next.recurring = src.recurring;
+      // the admin password is deliberately NOT restored
+    }, "Plan wiederhergestellt.", { backupReason: reason }).then(function(ok){
+      if(ok) renderBackups();
+      renderSettings();
+      return ok;
+    });
+  }
+
+  function downloadBackup(){
+    var data = { app: "reitplatz-belegungsplan", savedAt: new Date().toISOString(), state: {
+      hours: STATE.hours, plaetze: STATE.plaetze, bookings: STATE.bookings, recurring: STATE.recurring
+    } };
+    var blob = new Blob([JSON.stringify(data, null, 1)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "reitplatz-sicherung-" + stamp() + ".json";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    setStatus("Sicherungsdatei wird heruntergeladen.");
+  }
+
+  function uploadBackup(file){
+    var reader = new FileReader();
+    reader.onload = function(){
+      var data;
+      try{ data = JSON.parse(reader.result); }catch(e){ data = null; }
+      var st = data && data.state;
+      if(!st || !Array.isArray(st.plaetze) || typeof st.bookings !== "object" || !Array.isArray(st.recurring)){
+        setStatus("Diese Datei ist keine gültige Sicherung des Belegungsplans.", true);
+        return;
+      }
+      var n = Object.keys(st.bookings).length + st.recurring.length;
+      if(!window.confirm("Plan durch die Sicherung vom " + formatStamp(data.savedAt) + " ersetzen (" + n + " Einträge)?\n\n" +
+        "Der jetzige Stand wird vorher automatisch gesichert.")) return;
+      restoreState(st, "vor Einspielen einer Sicherungsdatei");
+    };
+    reader.readAsText(file);
   }
 
   // ---- Navigation ---------------------------------------------------------
@@ -1644,10 +1940,17 @@
   });
   els.addPlatzBtn.addEventListener("click", function(){
     if(STATE.plaetze.length >= 5) return;
-    var next = cloneState();
-    next.plaetze.push({ id: uid(), name: "Platz " + (next.plaetze.length + 1) });
-    commitState(next, "Platz hinzugefügt.");
-    renderSettings();
+    saveChange(function(next){
+      if(next.plaetze.length >= 5) return "Es sind höchstens 5 Stationen möglich.";
+      next.plaetze.push({ id: uid(), name: "Platz " + (next.plaetze.length + 1) });
+    }, "Platz hinzugefügt.").then(function(){ renderSettings(); });
+  });
+  els.downloadBackupBtn.addEventListener("click", downloadBackup);
+  els.uploadBackupBtn.addEventListener("click", function(){ els.uploadBackupInput.click(); });
+  els.uploadBackupInput.addEventListener("change", function(){
+    var f = els.uploadBackupInput.files && els.uploadBackupInput.files[0];
+    els.uploadBackupInput.value = "";
+    if(f && isAdmin()) uploadBackup(f);
   });
   els.openHour.addEventListener("change", handleHoursChange);
   els.closeHour.addEventListener("change", handleHoursChange);
@@ -1706,13 +2009,19 @@
       return;
     }
     els.pwError.hidden = true;
-    var next = cloneState();
-    next.adminHash = hashPassword(pw1);
-    adminToken = next.adminHash;
-    lsSet("reitplatz_admin", adminToken);
-    els.newPassword.value = "";
-    els.newPassword2.value = "";
-    commitState(next, "Admin-Passwort geändert. Andere Geräte müssen sich neu anmelden.");
+    var newHash = hashPassword(pw1);
+    pendingAdminToken = newHash; // keeps this device logged in when the new hash arrives
+    saveChange(function(next){
+      next.adminHash = newHash;
+    }, "Admin-Passwort geändert. Andere Geräte müssen sich neu anmelden.").then(function(ok){
+      pendingAdminToken = null;
+      if(!ok){ renderGrid(); return; }
+      adminToken = newHash;
+      lsSet("reitplatz_admin", adminToken);
+      els.newPassword.value = "";
+      els.newPassword2.value = "";
+      renderGrid();
+    });
   }
 
   els.adminBtn.addEventListener("click", function(){
@@ -1760,13 +2069,16 @@
       var fsMod = mods[1];
       fsApi = fsMod;
       var app = appMod.initializeApp(FIREBASE_CONFIG);
-      var fsDb = fsMod.getFirestore(app, FIREBASE_DATABASE_ID);
-      stateDocRef = fsMod.doc(fsDb, "reitplatz", "state");
+      fsDb = FIREBASE_DATABASE_ID === "(default)" ? fsMod.getFirestore(app) : fsMod.getFirestore(app, FIREBASE_DATABASE_ID);
+      stateDocRef = fsMod.doc(fsDb, "reitplatz", PLAN_DOC);
+      legacyDocRef = fsMod.doc(fsDb, "reitplatz", LEGACY_DOC);
+      backupIndexRef = fsMod.doc(fsDb, "reitplatz", BACKUP_INDEX_DOC);
+      var migrationTried = false;
       fsMod.onSnapshot(stateDocRef, function(snap){
         dbReady = true;
         els.previewBanner.hidden = true;
         if(snap.exists()){
-          STATE = snap.data();
+          STATE = normalizeState(snap.data());
           if(!isAdmin()){
             // e.g. the password was changed on another device
             if(!els.settingsBackdrop.hidden) closeSettings();
@@ -1774,14 +2086,26 @@
           }
           renderGrid();
           if(!els.settingsBackdrop.hidden) renderSettings();
-        } else {
-          // First run on a fresh database: seed it with the default state.
-          fsMod.setDoc(stateDocRef, STATE);
+        } else if(!migrationTried){
+          // First start after the safety update: take over the old plan once.
+          migrationTried = true;
+          fsMod.runTransaction(fsDb, function(tx){
+            return Promise.all([tx.get(stateDocRef), tx.get(legacyDocRef)]).then(function(s){
+              if(s[0].exists()) return;
+              var base = s[1].exists() ? s[1].data() : null;
+              var st = normalizeState(base);
+              if(base && base.adminHash) st.adminHash = base.adminHash;
+              st.migratedAt = new Date().toISOString();
+              tx.set(stateDocRef, st);
+            });
+          }).catch(function(err){
+            setStatus("Plan konnte nicht übernommen werden – " + errText(err) + ".", true);
+          });
         }
       }, function(err){
         dbReady = false;
         els.previewBanner.hidden = false;
-        setStatus("Verbindung zur Datenbank fehlgeschlagen: " + (err && err.message ? err.message : "unbekannter Fehler"), true);
+        setStatus("Verbindung zur Datenbank fehlgeschlagen – " + errText(err) + ".", true);
       });
     }).catch(function(e){
       els.previewBanner.hidden = false;
